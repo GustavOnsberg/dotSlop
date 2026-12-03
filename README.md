@@ -47,7 +47,7 @@ It isn't anymore.
 
 You don't download software anymore. You *summon* it.
 
-Is it a bit absurd? No!. Is it also a glimpse of where this is going? No, we are already here, this is the future and the now. Open`chess.slop` and find out. (Results vary. That's part of the charm: every launch is a
+Is it a bit absurd? No! Is it a glimpse of where this is going? No, we are already there, this is the future and the present. Open`chess.slop` and find out. (Results vary. That's part of the charm: every launch is a
 one-shot, and the app you get is the app you get.)
 
 ## Install
