@@ -145,13 +145,10 @@ The output only has to contain an HTML document; anything before `<!DOCTYPE html
 
 ## Good to know
 
-- **Every build is different.** Same file, different app each time. That's the point.
-- **The code is AI-generated and unreviewed.** It runs in a browser with a throwaway
-  profile and has no access to your files, but don't type secrets into an app you
-  just summoned from a filename.
+- **Every build is different.** Same file, different app each time. That's how the apps gets better over time.
+- **The code is AI-generated and unreviewed.** Reviewers makes mistakes.
 - **`slop.conf` is executed as bash.** Only use config files you trust.
-- If something goes wrong, the window shows the error output instead of an app. Close
-  it and open the file again to retry.
+- If something goes wrong, the window shows the error output instead of an app. Close it and open the file again to retry.
 
 ## Files
 
