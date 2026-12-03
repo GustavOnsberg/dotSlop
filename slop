@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# slop — open a .slop file: an AI builds the app on the fly, it runs, then vanishes.
+set -uo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+file="${1:-}"
+if [[ -z "$file" ]]; then
+  echo "usage: slop <name>.slop" >&2
+  exit 2
+fi
+
+name="$(basename "$file")"
+name="${name%.slop}"
+esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+safe_name="$(printf '%s' "$name" | esc)"
+
+# --- config -----------------------------------------------------------------
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+conf=""
+for c in "${SLOP_CONFIG:-}" "$HOME/.config/slop/slop.conf" "$here/slop.conf"; do
+  if [[ -n "$c" && -f "$c" ]]; then conf="$c"; break; fi
+done
+[[ -n "$conf" ]] || { echo "slop: no slop.conf found" >&2; exit 1; }
+PROMPT=""; COMMAND=""; FORMAT="claude-stream"
+# shellcheck disable=SC1090
+source "$conf"
+[[ -n "$PROMPT" && -n "$COMMAND" ]] || { echo "slop: $conf must set PROMPT and COMMAND" >&2; exit 1; }
+tool="${COMMAND%% *}"
+command -v "$tool" >/dev/null || { echo "slop: '$tool' (from COMMAND in $conf) not found in PATH" >&2; exit 1; }
+export SLOP_NAME="$name"
+export SLOP_PROMPT="${PROMPT//\{name\}/$name}"
+
+work="$(mktemp -d)"
+bpid=""; cpid=""
+cleanup() {
+  [[ -n "$cpid" ]] && { pkill -P "$cpid" 2>/dev/null; kill "$cpid" 2>/dev/null; }
+  rm -rf "$work"   # the app is gone once the window closes
+}
+trap cleanup EXIT
+
+page="$work/index.html"
+
+# --- loading window -------------------------------------------------------
+# The window shows this page and polls status.js (rewritten by this script) for
+# progress. When the build is done the page file is atomically replaced by the
+# app and status.js flips to done, which makes the window reload into the app.
+status() { # status <phase> <lines> <done>
+  printf 'window.__s={phase:"%s",lines:%s,done:%s};\n' "$1" "$2" "$3" > "$work/status.tmp" \
+    && mv "$work/status.tmp" "$work/status.js"
+}
+status "Starting Claude" 0 0
+
+cat > "$page" <<EOF
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>${safe_name}</title>
+<style>
+  html,body{height:100%;margin:0}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;
+       background:#0f1115;color:#e8eaf0;font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+  .spin{width:46px;height:46px;border-radius:50%;border:4px solid #2a2f3a;border-top-color:#7aa2ff;
+        animation:r 0.9s linear infinite}
+  @keyframes r{to{transform:rotate(360deg)}}
+  h1{margin:0;font-size:22px;font-weight:600}
+  #phase{margin:0;color:#c3c9d8}
+  #meta{margin:0;color:#8b93a7;font-variant-numeric:tabular-nums;min-height:1.4em}
+  .bar{width:240px;height:4px;border-radius:2px;background:#2a2f3a;overflow:hidden;position:relative}
+  .bar i{position:absolute;top:0;bottom:0;width:40%;background:#7aa2ff;border-radius:2px;
+         animation:s 1.3s ease-in-out infinite}
+  @keyframes s{0%{left:-40%}100%{left:100%}}
+  @media (prefers-color-scheme:light){body{background:#f5f6f8;color:#1b1e26}#phase{color:#3a4050}
+    .spin,.bar{border-color:#dde0e7;background:#dde0e7}.spin{background:none;border-top-color:#3b66e0}.bar i{background:#3b66e0}}
+</style></head>
+<body>
+  <div class="spin"></div>
+  <h1>Building ${safe_name}…</h1>
+  <div class="bar"><i></i></div>
+  <p id="phase">Starting Claude…</p>
+  <p id="meta"></p>
+<script>
+  var t0=Date.now();
+  function fmt(ms){var s=Math.floor(ms/1000);return Math.floor(s/60)+":"+("0"+s%60).slice(-2)}
+  function show(s){
+    document.getElementById("phase").textContent=s.phase+"…";
+    document.getElementById("meta").textContent=
+      (s.lines>0?s.lines+" lines written · ":"")+fmt(Date.now()-t0);
+    if(s.done)location.reload();
+  }
+  function poll(){
+    var el=document.createElement("script");
+    el.src="status.js?"+Date.now();
+    el.onload=function(){el.remove();show(window.__s);setTimeout(poll,400)};
+    el.onerror=function(){el.remove();setTimeout(poll,400)};
+    document.head.appendChild(el);
+  }
+  setInterval(function(){document.getElementById("meta").textContent=
+    (window.__s&&window.__s.lines>0?window.__s.lines+" lines written · ":"")+fmt(Date.now()-t0)},1000);
+  poll();
+</script>
+</body></html>
+EOF
+
+url="file://$page"
+
+# Standalone window: Chromium-based browser in app mode with a throwaway profile
+# (a fresh profile makes the process live exactly as long as the window).
+for b in "Google Chrome" "Chromium" "Microsoft Edge" "Brave Browser" "Arc"; do
+  bin="/Applications/$b.app/Contents/MacOS/$b"
+  if [[ -x "$bin" ]]; then
+    "$bin" --app="$url" --user-data-dir="$work/profile" \
+      --no-first-run --no-default-browser-check --window-size=900,700 >/dev/null 2>&1 &
+    bpid=$!
+    break
+  fi
+done
+[[ -z "$bpid" ]] && open "$url"
+
+# --- build ----------------------------------------------------------------
+echo "slop: building '${name}' with: ${COMMAND%% *}" >&2
+
+# Run from the temp dir so no project context leaks into the build.
+( cd "$work" && eval "$COMMAND" > out.txt 2> err.txt ) &
+cpid=$!
+
+while kill -0 "$cpid" 2>/dev/null; do
+  # Window closed during the build: abort.
+  if [[ -n "$bpid" ]] && ! kill -0 "$bpid" 2>/dev/null; then exit 0; fi
+  if [[ "$FORMAT" == "claude-stream" ]]; then
+    if grep -q text_delta "$work/out.txt" 2>/dev/null; then
+      lines=$(grep text_delta "$work/out.txt" | grep -o '\\n' | wc -l | tr -d ' ')
+      status "Writing the code" "$lines" 0
+    elif [[ -s "$work/out.txt" ]]; then
+      status "Claude is thinking" 0 0
+    fi
+  else
+    if [[ -s "$work/out.txt" ]]; then
+      lines=$(wc -l < "$work/out.txt" | tr -d ' ')
+      status "Writing the code" "$lines" 0
+    else
+      status "Working" 0 0
+    fi
+  fi
+  sleep 0.4
+done
+wait "$cpid"; rc=$?
+cpid=""
+
+if [[ "$FORMAT" == "claude-stream" ]]; then
+  # Pull the final answer out of the stream (JXA ships with macOS).
+  cat > "$work/extract.js" <<'JS'
+ObjC.import('Foundation');
+function run(argv) {
+  var data = $.NSFileManager.defaultManager.contentsAtPath(argv[0]);
+  var s = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)) || '', out = '';
+  s.split('\n').forEach(function (l) {
+    if (!l) return;
+    try { var j = JSON.parse(l); if (j.type === 'result' && !j.is_error && typeof j.result === 'string') out = j.result; } catch (e) {}
+  });
+  return out;
+}
+JS
+  osascript -l JavaScript "$work/extract.js" "$work/out.txt" > "$work/raw.txt" 2>> "$work/err.txt"
+else
+  cp "$work/out.txt" "$work/raw.txt"
+fi
+
+# Keep only the HTML document (drops any stray prose or code fences).
+awk '{l=tolower($0)}
+     !on && (l ~ /<!doctype/ || l ~ /<html/) {on=1}
+     on {print}
+     on && l ~ /<\/html>/ {exit}' "$work/raw.txt" > "$work/app.html"
+
+if [[ $rc -eq 0 && -s "$work/app.html" ]]; then
+  mv "$work/app.html" "$page"   # atomic swap: the loading window becomes the app
+else
+  echo "slop: build failed" >&2
+  detail="$(cat "$work/err.txt" "$work/raw.txt" 2>/dev/null | head -c 4000 | esc)"
+  cat > "$work/err.html" <<EOF
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>${safe_name} failed</title>
+<style>body{font:14px -apple-system,sans-serif;background:#0f1115;color:#e8eaf0;padding:32px}
+h1{font-size:20px}pre{white-space:pre-wrap;color:#ff8f8f;background:#1a1d24;padding:14px;border-radius:8px}</style></head>
+<body><h1>Couldn't build ${safe_name}</h1><p>Close this window and open the file again to retry.</p>
+<pre>${detail:-No output from the AI tool.}</pre></body></html>
+EOF
+  mv "$work/err.html" "$page"
+fi
+status "Done" 0 1   # tells the loading window to reload into the app/error page
+
+# --- wait until the window is closed ----------------------------------------
+if [[ -n "$bpid" ]]; then
+  wait "$bpid"
+else
+  read -r -p "slop: running '${name}' in your browser. Press Enter to close and delete it. " _ || sleep 3600
+fi
